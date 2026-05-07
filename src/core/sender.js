@@ -1,6 +1,7 @@
 // network-transfer.js
 import fs from "fs";
 import path from "path";
+import { execFileSync } from "child_process";
 import axios from "axios";
 import FormData from "form-data";
 import chalk from "chalk";
@@ -8,18 +9,62 @@ import { getNicknameIP } from "./nickname.js";
 import archiver from "archiver";
 import os from "os";
 
+// ---------------------------------------------------------------------------
+// Private helpers
+// ---------------------------------------------------------------------------
+
+function formatBytes(bytes) {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1073741824) return `${(bytes / 1048576).toFixed(1)} MB`;
+    return `${(bytes / 1073741824).toFixed(2)} GB`;
+}
+
+// Sends a pre-flight request to check whether the receiver requires confirmation.
+// Returns:
+//   true  — receiver confirmed (confirm mode, user said yes)
+//   false — receiver declined (confirm mode, user said no / timed out)
+//   null  — receiver not in confirm mode (proceed without asking)
+async function sendPreflight(ip, filePath, fileSize) {
+    try {
+        const res = await axios.post(
+            `http://${ip}:5050/request`,
+            {
+                senderHostname: os.hostname(),
+                filename: path.basename(filePath),
+                size: fileSize,
+            },
+            { timeout: 35000 } // 25 s prompt + ~10 s network buffer
+        );
+        return res.data?.accepted ?? null;
+    } catch (err) {
+        if (err.response?.status === 404) return null; // no confirm mode — proceed
+        throw err; // real network / server error — bubble up to sendFile
+    }
+}
+
+// ---------------------------------------------------------------------------
+// sendFile — send a file or folder to a device by nickname
+// opts.showProgress controls whether an inline progress bar is rendered.
+// Set to false when sending to multiple devices to avoid interleaved output.
+// ---------------------------------------------------------------------------
+
 /**
  * Public: sendFile
- * - nickname: device nickname to resolve on network
- * - targetPath: file or folder path to send
- * - medium: "lan" | "wifi" | "wan" (optional)
+ * - nickname: device nickname to resolve on the network
+ * - targetPath: file or folder to send
+ * - medium: "lan" | "wan" (optional, reserved for future WAN routing)
+ * - opts.showProgress: display an inline progress bar (default true)
  */
-export async function sendFile(nickname, targetPath, medium) {
+export async function sendFile(
+    nickname,
+    targetPath,
+    medium,
+    { showProgress = true } = {}
+) {
     if (!fs.existsSync(targetPath)) {
         console.log(
-            chalk.redBright(
-                `✖ The specified path does not exist: ${targetPath}`
-            )
+            chalk.redBright(`✖ The specified path does not exist: ${targetPath}`)
         );
         console.log(chalk.gray("Please provide a valid file or folder path."));
         return;
@@ -34,9 +79,7 @@ export async function sendFile(nickname, targetPath, medium) {
         ip = await discoverDevice(nickname, medium);
         if (!ip) {
             console.log(
-                chalk.redBright(
-                    `✖ Could not locate '${nickname}' on your network.`
-                )
+                chalk.redBright(`✖ Could not locate '${nickname}' on your network.`)
             );
             return;
         }
@@ -47,21 +90,63 @@ export async function sendFile(nickname, targetPath, medium) {
 
     if (stat.isDirectory()) {
         const zipPath = `${targetPath}.zip`;
-        console.log(chalk.gray(`📦 Compressing folder before transfer...`));
+        console.log(chalk.gray("📦 Compressing folder before transfer..."));
         try {
             await zipFolder(targetPath, zipPath);
             fileToSend = zipPath;
         } catch (err) {
             console.log(
-                chalk.redBright("✖ Compression failed: ") +
-                    chalk.gray(err.message)
+                chalk.redBright("✖ Compression failed: ") + chalk.gray(err.message)
             );
             return;
         }
     }
 
+    const fileSize = fs.statSync(fileToSend).size;
+
+    // Pre-flight — let the receiver confirm or decline (no-op when confirm mode is off)
+    let preflightResult;
+    try {
+        preflightResult = await sendPreflight(ip, fileToSend, fileSize);
+    } catch (err) {
+        console.log(
+            chalk.redBright("✖ Could not reach receiver: ") + chalk.gray(err.message)
+        );
+        if (stat.isDirectory()) {
+            try {
+                fs.unlinkSync(fileToSend);
+            } catch {}
+        }
+        return;
+    }
+
+    if (preflightResult === false) {
+        console.log(chalk.yellow("⚠ Transfer declined by receiver."));
+        if (stat.isDirectory()) {
+            try {
+                fs.unlinkSync(fileToSend);
+            } catch {}
+        }
+        return;
+    }
+
+    // Build the multipart form — pass knownLength so getLengthSync() returns a
+    // precise total, which lets axios populate onUploadProgress.total.
     const form = new FormData();
-    form.append("file", fs.createReadStream(fileToSend));
+    form.append("file", fs.createReadStream(fileToSend), { knownLength: fileSize });
+
+    let contentLength;
+    try {
+        contentLength = form.getLengthSync();
+    } catch {
+        contentLength = undefined;
+    }
+
+    const headers = {
+        ...form.getHeaders(),
+        "x-grtr-is-folder": stat.isDirectory() ? "true" : "false",
+        ...(contentLength !== undefined ? { "content-length": contentLength } : {}),
+    };
 
     console.log(
         chalk.yellow(
@@ -71,21 +156,127 @@ export async function sendFile(nickname, targetPath, medium) {
 
     try {
         await axios.post(`http://${ip}:5050/upload`, form, {
-            headers: form.getHeaders(),
+            headers,
+            maxBodyLength: Infinity,
+            maxContentLength: Infinity,
             timeout: 1000000,
+            ...(showProgress && {
+                onUploadProgress: ({ loaded, total }) => {
+                    if (total) {
+                        const pct = Math.min(100, Math.round((loaded / total) * 100));
+                        const filled = Math.round(pct / 5);
+                        const bar = "█".repeat(filled) + "░".repeat(20 - filled);
+                        process.stdout.write(
+                            `\r  [${bar}] ${pct}%  (${formatBytes(loaded)} / ${formatBytes(total)})  `
+                        );
+                    } else {
+                        process.stdout.write(`\r  Sent: ${formatBytes(loaded)}  `);
+                    }
+                },
+            }),
         });
+        if (showProgress) process.stdout.write("\n");
         console.log(chalk.greenBright("✅ Transfer completed successfully!"));
     } catch (err) {
+        if (showProgress) process.stdout.write("\n");
         console.log(
             chalk.redBright("✖ Transfer failed: ") + chalk.gray(err.message)
         );
     } finally {
-        // clean up temp zip if we created one
+        // Clean up the temporary zip we created for a directory transfer
         if (stat.isDirectory() && fileToSend.endsWith(".zip")) {
             try {
                 fs.unlinkSync(fileToSend);
             } catch {}
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// sendToMany — send the same file/folder to multiple devices in parallel
+// ---------------------------------------------------------------------------
+
+export async function sendToMany(nicknames, targetPath, medium) {
+    console.log(
+        chalk.cyan(`📡 Sending to ${nicknames.length} device(s) in parallel...`)
+    );
+    // showProgress: false prevents interleaved \r progress lines across workers
+    const results = await Promise.allSettled(
+        nicknames.map((nick) =>
+            sendFile(nick, targetPath, medium, { showProgress: false })
+        )
+    );
+    results.forEach((result, i) => {
+        if (result.status === "rejected") {
+            console.log(
+                chalk.redBright(`✖ ${nicknames[i]}: `) +
+                    chalk.gray(result.reason?.message ?? "unknown error")
+            );
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// sendClipboard — read the system clipboard and send its text to a nickname
+// ---------------------------------------------------------------------------
+
+export async function sendClipboard(nickname) {
+    let text;
+    try {
+        if (process.platform === "darwin") {
+            text = execFileSync("pbpaste", [], { encoding: "utf8" });
+        } else if (process.platform === "win32") {
+            text = execFileSync(
+                "powershell.exe",
+                ["-NoProfile", "-Command", "Get-Clipboard"],
+                { encoding: "utf8" }
+            );
+        } else {
+            // Linux: try xclip (X11), fall back to xsel
+            try {
+                text = execFileSync(
+                    "xclip",
+                    ["-selection", "clipboard", "-o"],
+                    { encoding: "utf8" }
+                );
+            } catch {
+                text = execFileSync("xsel", ["--clipboard", "--output"], {
+                    encoding: "utf8",
+                });
+            }
+        }
+    } catch (err) {
+        console.log(
+            chalk.redBright("✖ Could not read clipboard: ") + chalk.gray(err.message)
+        );
+        console.log(
+            chalk.gray(
+                "  On Linux, install xclip:  sudo apt install xclip\n" +
+                    "                     or:  sudo dnf install xclip"
+            )
+        );
+        return;
+    }
+
+    if (!text || !text.trim()) {
+        console.log(chalk.yellow("⚠ Clipboard is empty."));
+        return;
+    }
+
+    const tmpFile = path.join(os.tmpdir(), `grtr-clip-${Date.now()}.txt`);
+    fs.writeFileSync(tmpFile, text, "utf8");
+    console.log(
+        chalk.gray(
+            `📋 Clipboard content (${formatBytes(Buffer.byteLength(text, "utf8"))}) saved to temp file.`
+        )
+    );
+
+    try {
+        await sendFile(nickname, tmpFile);
+    } finally {
+        try {
+            fs.unlinkSync(tmpFile);
+        } catch {}
     }
 }
 
@@ -159,7 +350,6 @@ export async function discoverDevice(nickname, medium) {
     const queue = [];
     for (const subnet of subnets) {
         for (let i = 1; i <= 255; i++) {
-            // Optionally skip .255 or .0 if you want; using 1..255 is fine for typical devices
             queue.push(`${subnet}.${i}`);
         }
     }
@@ -185,9 +375,7 @@ export async function discoverDevice(nickname, medium) {
                 foundIP = ip;
                 aborted = true;
                 console.log(
-                    chalk.greenBright(
-                        `\n✅ Device '${nickname}' found at ${ip}`
-                    )
+                    chalk.greenBright(`\n✅ Device '${nickname}' found at ${ip}`)
                 );
                 return ip;
             }
@@ -206,8 +394,6 @@ export async function discoverDevice(nickname, medium) {
         while (!aborted) {
             const ip = queue.shift();
             if (!ip) break;
-            // scan and allow other workers to proceed even if it takes TIMEOUT
-            // no await throttle here; worker loop ensures concurrency limit
             await scanIp(ip);
         }
     });
@@ -218,9 +404,7 @@ export async function discoverDevice(nickname, medium) {
     if (!foundIP) {
         console.log(
             "\n" +
-                chalk.redBright(
-                    `✖ No response from devices on scanned subnets.`
-                )
+                chalk.redBright(`✖ No response from devices on scanned subnets.`)
         );
         return null;
     }

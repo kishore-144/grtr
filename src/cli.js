@@ -1,42 +1,84 @@
 #!/usr/bin/env node
 
+import { createRequire } from "module";
 import { Command } from "commander";
 import chalk from "chalk";
-import { setMode, getMode } from "./core/config.js";
+import { setMode, setAPI } from "./core/config.js";
 import { startServer } from "./core/server.js";
-import { sendFile } from "./core/sender.js";
+import { sendFile, sendToMany, sendClipboard } from "./core/sender.js";
 import { receiveFile } from "./core/receiver.js";
-import { registerNickname, getNicknameIP } from "./core/nickname.js";
+import { listNicknames, forgetNickname } from "./core/nickname.js";
+
+const require = createRequire(import.meta.url);
+const { version } = require("../package.json");
 
 const program = new Command();
 program
     .name("grtr")
     .description("Instant file/folder transfer CLI using nicknames")
-    .version("1.0.52");
+    .version(version);
 
+// Start the receiver server
 program
-    .command("serve <nickname>")
-    .description("Serve your device under a nickname")
+    .command("serve <nickname> [outputDir]")
+    .description("Serve your device under a nickname, optionally saving to a custom folder")
+    .option("--confirm", "Prompt before accepting each incoming transfer")
+    .action((nickname, outputDir, options) => {
+        startServer(nickname, outputDir, { confirm: options.confirm ?? false });
+    });
+
+// Send file or folder — comma-separate nicknames for multi-device broadcast
+program
+    .command("send <nickname> <path> [medium]")
+    .description(
+        "Send a file or folder to a nickname. " +
+            "Use comma-separated nicknames to send to multiple devices at once."
+    )
+    .action((nicknameArg, filePath, medium) => {
+        const nicknames = nicknameArg
+            .split(",")
+            .map((n) => n.trim())
+            .filter(Boolean);
+        if (nicknames.length > 1) {
+            sendToMany(nicknames, filePath, medium);
+        } else {
+            sendFile(nicknames[0], filePath, medium);
+        }
+    });
+
+// Send clipboard contents
+program
+    .command("clip <nickname>")
+    .description("Send your clipboard text to a nickname as a .txt file")
     .action((nickname) => {
-        startServer(nickname);
+        sendClipboard(nickname);
     });
 
-program
-    .command("send <nickname> <path> <medium>")
-    .description("Send file/folder to nickname")
-    .action((nickname, path, medium) => {
-        sendFile(nickname, path);
-    });
-
-// Receive file
+// Receive mode (informational)
 program
     .command("receive <nickname>")
-    .description("Receive file/folder from nickname")
+    .description("Show how to prepare this device to receive files")
     .action((nickname) => {
         receiveFile(nickname);
     });
 
-// Change mode
+// List all saved nicknames
+program
+    .command("list")
+    .description("List all saved nickname → IP mappings")
+    .action(() => {
+        listNicknames();
+    });
+
+// Remove a saved nickname
+program
+    .command("forget <nickname>")
+    .description("Remove a saved nickname from local storage")
+    .action((nickname) => {
+        forgetNickname(nickname);
+    });
+
+// Switch LAN / WAN mode
 program
     .command("mode <type>")
     .description("Switch between LAN or WAN mode")
@@ -45,12 +87,12 @@ program
         console.log(chalk.green(`Mode set to: ${type}`));
     });
 
-// Register nickname manually
+// Set relay API base URL (for WAN mode)
 program
     .command("newapi <url>")
-    .description("Register new relay/relay API base URL")
+    .description("Set relay API base URL (used in WAN mode)")
     .action((url) => {
-        registerNickname(url);
+        setAPI(url);
     });
 
 program.parse(process.argv);

@@ -1,12 +1,11 @@
 <h1 align="center">🚀 grtr — Instant File & Folder Sharing CLI</h1>
 
 <p align="center">
-  <b>Fast, local-first file transfer tool for developers.</b><br/>
-  Send and receive files or folders instantly over LAN or WAN — all from your terminal.
+  <b>Fast, local-first file transfer for developers. No IPs. No cloud. Just nicknames.</b>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.0.0-blue.svg?style=flat-square" />
+  <img src="https://img.shields.io/badge/version-2.0.1-blue.svg?style=flat-square" />
   <img src="https://img.shields.io/badge/build-passing-brightgreen.svg?style=flat-square" />
   <img src="https://img.shields.io/badge/license-MIT-yellow.svg?style=flat-square" />
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-orange.svg?style=flat-square" />
@@ -14,221 +13,28 @@
 
 ---
 
-## 🧭 Overview
+## What is grtr?
 
-`grtr` (**Greater**) is a command-line tool built with **Node.js** for fast and reliable file transfers across devices.  
-It lets you share files and folders instantly using human-readable **nicknames** instead of messy IP addresses.
+**grtr** (short for *Greater*) is a terminal tool that lets you send files and folders between computers on the same network — without typing a single IP address.
 
-Designed for **developers, IT teams, and local networks**, it’s like “AirDrop for terminals.”
+You give each device a nickname. Then you just do:
 
----
+```
+grtr serve laptop          ← on the receiving machine
+grtr send laptop ./report.pdf  ← on the sending machine
+```
 
-## ✨ Features
-
-✅ **Peer-to-Peer (LAN) Transfers** — no cloud dependency  
-✅ **Nickname-based system** — `grtr send mypc ./docs`  
-✅ **Auto-zip for folders** — sends entire directories easily  
-✅ **Simple, scriptable CLI** — perfect for dev workflows  
-✅ **Configurable WAN mode** _(coming soon)_ for global sharing  
-✅ **Cross-platform** — works on Windows, macOS, and Linux
+That's it. Think of it as **AirDrop for your terminal**, built for developers.
 
 ---
 
-## ⚙️ Installation
-
-### 🧩 Using npm (recommended)
+## Install
 
 ```bash
 npm install -g grtr
 ```
 
-Or, for local testing:
-
-```bash
-git clone https://github.com/kishore-144/grtr.git
-cd grtr
-npm link
-```
-
-Then test:
-
-```bash
-grtr --help
-```
-
----
-
-## 🖥️ Usage Guide
-
-### 🟢 Start the Receiver (Server)
-
-```bash
-grtr serve <nickname>
-```
-
-Example:
-
-```bash
-grtr serve mypc
-```
-
-Optionally specify a custom folder to save received files:
-
-```bash
-grtr serve mypc "D:\Received"
-```
-
----
-
-### 🟡 Send Files or Folders
-
-```bash
-grtr send <nickname> <path> <mode>
-```
-
-Examples:
-
-```bash
-grtr send mypc ./report.pdf lan
-grtr send mypc "C:\Users\KISHORE B\Desktop\Project Folder"
-```
-
-or
-
-```bash
-grtr send mypc ./report.pdf wan
-grtr send mypc "C:\Users\KISHORE B\Desktop\Project Folder"
-```
-
-🧠 Tip: `grtr` automatically zips folders before sending for optimal speed.
-
----
-
-### 🟣 Receive Mode (Manual)
-
-```bash
-grtr receive <nickname>
-```
-
-Displays listening status and helps users verify setup.
-
----
-
-### 🔄 Switch Between LAN and WAN
-
-```bash
-grtr mode <type>
-```
-
-Examples:
-
-```bash
-grtr mode lan
-grtr mode wan
-```
-
----
-
-### 🌐 Set Custom Relay API (for WAN transfers)
-
-```bash
-grtr newapi <url>
-```
-
-Example:
-
-```bash
-grtr newapi https://relay.grtr.io
-```
-
----
-
-## 🧰 Configuration
-
-All configurations are stored locally in:
-
-```
-~/.grtr.json
-```
-
-Nickname mappings:
-
-```
-~/.grtr-nicknames.json
-```
-
-Each nickname maps to its current LAN IP, updated automatically when you run `serve`.
-
----
-
-## ⚡ Example Workflow
-
-**Device A (Receiver):**
-
-```bash
-grtr serve laptop
-```
-
-Output:
-
-```
-Registered nickname laptop at 192.168.1.10
-Serving as 'laptop' on port 5050
-```
-
-**Device B (Sender):**
-
-```bash
-grtr send laptop ./files/test.txt
-```
-
-Output:
-
-```
-Sending test.txt to laptop (192.168.1.10)...
-Transfer complete!
-```
-
-Receiver sees:
-
-```
-Received: test.txt
-```
-
----
-
-## 📦 Project Structure
-
-```
-grtr/
-├── cli.js                # Main CLI entry point
-├── index.js              # Exports core functions
-├── package.json          # npm metadata and bin config
-└── core/
-    ├── config.js
-    ├── nickname.js
-    ├── server.js
-    ├── sender.js
-    └── receiver.js
-```
-
----
-
-## 🧠 Technology Stack
-
-- **Node.js** (v18+)
-- **Express** for HTTP handling
-- **Axios** for transfers
-- **Archiver** for zipping folders
-- **Multer** for uploads
-- **Commander.js** for CLI parsing
-- **Chalk** for colorful output
-
----
-
-## 🛠️ Development Setup
-
-Clone the repo and link it globally:
+Or try it locally without installing:
 
 ```bash
 git clone https://github.com/kishore-144/grtr.git
@@ -237,54 +43,251 @@ npm install
 npm link
 ```
 
-Run locally:
+---
+
+## Quick Start
+
+**On the machine that will receive files:**
 
 ```bash
-node cli.js serve mypc
+grtr serve mypc
 ```
 
-Unlink when done:
+You'll see:
+```
+Registered nickname mypc at 192.168.1.10
+🌐 Serving as 'mypc' on port 5050
+```
+
+**On the machine that will send files:**
 
 ```bash
-npm unlink -g grtr
+grtr send mypc ./Documents/report.pdf
+```
+
+You'll see a live progress bar, and the file appears on the receiver instantly.
+
+---
+
+## All Commands
+
+### `grtr serve <nickname> [folder] [--confirm]`
+
+Start your device as a receiver under a nickname.
+
+```bash
+grtr serve mypc                        # save received files to current folder
+grtr serve mypc ~/Downloads            # save to a specific folder
+grtr serve mypc ~/Downloads --confirm  # ask before accepting each transfer
+```
+
+- The nickname is saved automatically with your current IP. You only need to run `serve` once when you start working — the sender can discover you automatically after that.
+- `--confirm` turns on a prompt so you can accept or reject each incoming file before it's saved.
+
+---
+
+### `grtr send <nickname> <path> [medium]`
+
+Send a file or folder to a device by nickname.
+
+```bash
+grtr send mypc ./report.pdf        # send a single file
+grtr send mypc ./project-folder    # send a whole folder (auto-zipped & unzipped)
+grtr send mypc ./notes.txt lan     # explicitly specify LAN mode
+```
+
+**Folders:** grtr automatically zips the folder before sending and unzips it on the receiver side. You don't need to do anything manually.
+
+**Progress bar:** You'll see a live progress bar during the transfer:
+```
+  [████████████░░░░░░░░] 60%  (12.3 MB / 20.5 MB)
 ```
 
 ---
 
-## 🔒 Firewall & Connectivity Notes
+### `grtr send <nickname1,nickname2> <path>` — Send to Multiple Devices
 
-If transfers fail with `ECONNREFUSED`, check:
+Separate nicknames with a comma to send to several devices at once.
 
-- Receiver is running (`grtr serve`)
-- Both devices are on same LAN
-- Windows Firewall allows **Node.js** inbound connections
+```bash
+grtr send laptop,desktop,server01 ./build.zip
+```
 
----
-
-## 🚧 Upcoming Features
-
-- 🌍 **WAN Relay Mode** — send files globally using WebSocket signaling
-- 📦 **Auto-Unzip on Receive**
-- 🔁 **Progress bars and speed metrics**
-- 🔐 **Optional encrypted transfer mode**
+All transfers run in parallel. You'll see a result summary at the end.
 
 ---
 
-## 👨‍💻 Author
+### `grtr clip <nickname>`
 
-**Kishore B**  
-🎓 B.Tech Computer Science & Engineering  
-💡 Passionate about decentralized systems and developer tools  
-🔗 [GitHub: kishore-144](https://github.com/kishore-144)
+Send whatever text is currently in your clipboard to another device.
+
+```bash
+grtr clip mypc
+```
+
+The clipboard content is sent as a `.txt` file. Useful for copying terminal output, code snippets, or URLs between machines.
+
+> **Linux users:** Requires `xclip` or `xsel`. Install with:
+> ```bash
+> sudo apt install xclip      # Debian / Ubuntu
+> sudo dnf install xclip      # Fedora / RHEL
+> ```
+> macOS and Windows work out of the box.
 
 ---
 
-## 📜 License
+### `grtr list`
 
-Licensed under the **MIT License** — free to use, modify, and distribute.
+Show all saved nicknames and their last-known IP addresses.
+
+```bash
+grtr list
+```
+
+Output:
+```
+NICKNAME            IP ADDRESS
+────────────────────────────────
+laptop              192.168.1.10
+desktop             192.168.1.25
+server01            10.0.0.5
+```
+
+---
+
+### `grtr forget <nickname>`
+
+Remove a saved nickname from local storage.
+
+```bash
+grtr forget server01
+```
+
+Useful when a machine is gone or its IP has permanently changed and you want a clean start.
+
+---
+
+### `grtr receive <nickname>`
+
+Shows a reminder on how to prepare this device to receive files.
+
+```bash
+grtr receive mypc
+```
+
+---
+
+### `grtr mode <lan|wan>`
+
+Switch between LAN and WAN modes. LAN is the default.
+
+```bash
+grtr mode lan
+grtr mode wan
+```
+
+---
+
+### `grtr newapi <url>`
+
+Set the relay API base URL used in WAN mode.
+
+```bash
+grtr newapi https://relay.example.com
+```
+
+---
+
+## How Device Discovery Works
+
+When you run `grtr send mypc ./file.txt`:
+
+1. grtr checks `~/.grtr-nicknames.json` to see if `mypc` has a saved IP.
+2. **If found** — it connects directly. Fast.
+3. **If not found** — it scans your entire LAN subnet (e.g. `192.168.1.1–255`) using 120 parallel requests with a 250 ms timeout per host. It stops the moment it finds the device with the matching nickname.
+
+The scan is designed to be fast: a typical LAN scan completes in under 3 seconds.
+
+---
+
+## Transfer Confirmation (--confirm)
+
+When you start the receiver with `--confirm`, grtr will pause each incoming transfer and ask you in the terminal before saving anything:
+
+```
+📨 'report.pdf' (2.3 MB) from alice-macbook — Accept? [y/N]
+```
+
+- Type `y` and press Enter to accept.
+- Press Enter (or wait 25 seconds) to reject.
+- The sender is held in a waiting state during this time.
+
+This is useful on shared networks where you want control over what gets saved.
+
+---
+
+## Configuration Files
+
+grtr stores everything locally — no accounts, no cloud.
+
+| File | Purpose |
+|---|---|
+| `~/.grtr.json` | Mode setting (`lan`/`wan`) and relay API URL |
+| `~/.grtr-nicknames.json` | Nickname → IP address mappings |
+
+---
+
+## Troubleshooting
+
+**Transfer fails with `ECONNREFUSED`**
+- Make sure the receiver is running (`grtr serve`)
+- Both devices must be on the same network
+- On Windows: allow Node.js through the firewall
+
+**Device not found during scan**
+- Run `grtr serve <nickname>` on the receiver first to register its IP
+- Make sure the receiver's firewall allows port 5050
+
+**Clipboard doesn't work on Linux**
+- Install `xclip`: `sudo apt install xclip`
+- On Wayland, `xclip` may require the `xwayland` compatibility layer
+
+---
+
+## Technology Stack
+
+| Tool | Used for |
+|---|---|
+| Node.js (v18+) | Runtime |
+| Express | Receiver HTTP server |
+| Axios | File transfer HTTP client |
+| Archiver | Folder compression |
+| extract-zip | Automatic folder unzip on receive |
+| Multer | Multipart file upload handling |
+| Commander.js | CLI argument parsing |
+| Chalk | Terminal colours |
+
+---
+
+## Development
+
+```bash
+git clone https://github.com/kishore-144/grtr.git
+cd grtr
+npm install
+npm link              # makes `grtr` available globally
+npm run tests-ci      # run the test suite
+npm run coverage      # generate coverage report
+```
+
+---
+
+## License
+
+MIT — free to use, modify, and distribute.
 
 ---
 
 <p align="center">
-  <b>⚡ Built by a developer, for developers. Simple. Fast. Powerful. ⚡</b>
+  <b>Built by developers, for developers. Simple. Fast. No cloud required.</b>
 </p>

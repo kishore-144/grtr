@@ -3,6 +3,21 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import fs from "fs";
 import path from "path";
 
+// Must be at top level — vi.mock is hoisted before imports, so this runs
+// before config.js is loaded, ensuring the module always sees the mock.
+vi.mock("fs", () => {
+    const existsSync = vi.fn();
+    const readFileSync = vi.fn();
+    const writeFileSync = vi.fn();
+
+    return {
+        existsSync,
+        readFileSync,
+        writeFileSync,
+        default: { existsSync, readFileSync, writeFileSync },
+    };
+});
+
 let configModule;
 let mockConfigPath = path.join(
     process.env.HOME || process.env.USERPROFILE,
@@ -12,21 +27,6 @@ let mockConfigPath = path.join(
 beforeEach(async () => {
     vi.resetModules();
     vi.clearAllMocks();
-
-    // Create mocks
-    vi.mock("fs", () => {
-        const existsSync = vi.fn();
-        const readFileSync = vi.fn();
-        const writeFileSync = vi.fn();
-
-        return {
-            existsSync,
-            readFileSync,
-            writeFileSync,
-            default: { existsSync, readFileSync, writeFileSync },
-        };
-    });
-
     configModule = await import("../../src/core/config.js");
 });
 

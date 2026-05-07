@@ -9,7 +9,7 @@
         "coverage": "vitest run --coverage"
     },
     "bin": {
-        "grtr": "./cli.js"
+        "grtr": "./src/cli.js"
     },
     "keywords": [
         "file-transfer",
