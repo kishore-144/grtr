@@ -52,7 +52,7 @@ describe("startServer", () => {
     });
 
     it("should call registerNickname, print info when server starts", () => {
-        expect(registerNickname).toHaveBeenCalledWith("prod");
+        expect(registerNickname).toHaveBeenCalledWith("prod", 5050);
         expect(consoleLog).toHaveBeenCalled();
     });
 });

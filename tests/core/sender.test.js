@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import fs from "fs";
 import os from "os";
 import { sendFile, discoverDevice } from "../../src/core/sender.js";
-import { getNicknameIP } from "../../src/core/nickname.js";
+import { getNicknameEntry } from "../../src/core/nickname.js";
 import axios from "axios";
 
 // ---------------------------------------------------------------------------
@@ -12,6 +12,13 @@ import axios from "axios";
 
 vi.mock("../../src/core/nickname.js", () => ({
     getNicknameIP: vi.fn(),
+    getNicknameEntry: vi.fn(),
+}));
+
+vi.mock("../../src/core/config.js", () => ({
+    getToken: vi.fn().mockReturnValue(null),
+    getMode: vi.fn().mockReturnValue("lan"),
+    getConfig: vi.fn().mockReturnValue({ mode: "lan", api: "" }),
 }));
 
 vi.mock("axios", () => ({
@@ -21,7 +28,6 @@ vi.mock("axios", () => ({
     },
 }));
 
-// FormData mock — provides the minimal surface used by sendFile
 vi.mock("form-data", () => ({
     default: class FormDataMock {
         append() {}
@@ -66,13 +72,13 @@ describe("sendFile()", () => {
     });
 
     // Test Case: 2
-    // The pre-flight POST /request returns a 404-shaped error (server not in
-    // confirm mode) → sendFile treats it as "no confirm required" and proceeds.
+    // Pre-flight POST /request returns a 404 (server not in confirm mode)
+    // → sendFile treats it as "no confirmation required" and proceeds.
     it("uploads file directly when nickname IP is already known", async () => {
         vi.spyOn(fs, "existsSync").mockReturnValue(true);
         vi.spyOn(fs, "statSync").mockReturnValue({ isDirectory: () => false });
         vi.spyOn(fs, "createReadStream").mockReturnValue({});
-        getNicknameIP.mockReturnValue("192.168.1.100");
+        getNicknameEntry.mockReturnValue({ ip: "192.168.1.100", port: 5050 });
 
         // /request → 404 (no confirm mode, sender proceeds)
         axios.post.mockRejectedValueOnce(
@@ -84,7 +90,7 @@ describe("sendFile()", () => {
         await sendFile("laptop", "/fake/file.txt");
 
         expect(axios.post).toHaveBeenCalledWith(
-            "http://192.168.1.100:5050/upload",
+            "https://192.168.1.100:5050/upload",
             expect.anything(),
             expect.anything()
         );
@@ -94,12 +100,11 @@ describe("sendFile()", () => {
     });
 
     // Test Case: 3
-    // Pre-flight reaches the server but the upload itself fails with a network error.
     it("logs transfer failure when the upload request fails", async () => {
         vi.spyOn(fs, "existsSync").mockReturnValue(true);
         vi.spyOn(fs, "statSync").mockReturnValue({ isDirectory: () => false });
         vi.spyOn(fs, "createReadStream").mockReturnValue({});
-        getNicknameIP.mockReturnValue("192.168.1.100");
+        getNicknameEntry.mockReturnValue({ ip: "192.168.1.100", port: 5050 });
 
         // /request → 404 (no confirm mode)
         axios.post.mockRejectedValueOnce(
@@ -118,8 +123,7 @@ describe("sendFile()", () => {
     // Test Case: 4
     it("logs an error when no IP is found and discovery returns null", async () => {
         vi.spyOn(fs, "existsSync").mockReturnValue(true);
-        getNicknameIP.mockReturnValue(null);
-        // Empty interfaces → discoverDevice returns null immediately
+        getNicknameEntry.mockReturnValue(null);
         vi.spyOn(os, "networkInterfaces").mockReturnValue({});
 
         await sendFile("unknowndevice", "/fake/file.txt");
@@ -165,11 +169,8 @@ describe("discoverDevice()", () => {
     // Test Case: 2
     it("returns null when no host on the subnet responds with a matching nickname", async () => {
         vi.spyOn(os, "networkInterfaces").mockReturnValue({
-            eth0: [
-                { family: "IPv4", internal: false, address: "10.0.0.1" },
-            ],
+            eth0: [{ family: "IPv4", internal: false, address: "10.0.0.1" }],
         });
-        // All /whoami requests time out / refuse
         axios.get.mockRejectedValue(new Error("ECONNREFUSED"));
 
         const ip = await discoverDevice("laptop");
@@ -180,13 +181,10 @@ describe("discoverDevice()", () => {
     // Test Case: 3
     it("returns the IP when exactly one host responds with the matching nickname", async () => {
         vi.spyOn(os, "networkInterfaces").mockReturnValue({
-            eth0: [
-                { family: "IPv4", internal: false, address: "10.0.0.1" },
-            ],
+            eth0: [{ family: "IPv4", internal: false, address: "10.0.0.1" }],
         });
-        // Only 10.0.0.42 responds with a match; all others time out
         axios.get.mockImplementation(async (url) => {
-            if (url === "http://10.0.0.42:5050/whoami") {
+            if (url === "https://10.0.0.42:5050/whoami") {
                 return { data: { nickname: "laptop" } };
             }
             throw new Error("ECONNREFUSED");
@@ -200,26 +198,21 @@ describe("discoverDevice()", () => {
     // Test Case: 4
     it("skips virtual/loopback adapters and only scans physical interfaces", async () => {
         vi.spyOn(os, "networkInterfaces").mockReturnValue({
-            // Should be excluded by the virtualPattern filter
             "vEthernet (WSL)": [
                 { family: "IPv4", internal: false, address: "172.31.0.1" },
             ],
-            // Real physical interface
-            eth0: [
-                { family: "IPv4", internal: false, address: "192.168.1.5" },
-            ],
+            eth0: [{ family: "IPv4", internal: false, address: "192.168.1.5" }],
         });
         axios.get.mockRejectedValue(new Error("ECONNREFUSED"));
 
         await discoverDevice("laptop");
 
-        // All scanned URLs must belong to the 192.168.1.x subnet, not 172.31.x
         const calledUrls = axios.get.mock.calls.map(([url]) => url);
         expect(
-            calledUrls.every((url) => url.startsWith("http://192.168.1."))
+            calledUrls.every((url) => url.startsWith("https://192.168.1."))
         ).toBe(true);
         expect(
-            calledUrls.some((url) => url.startsWith("http://172.31."))
+            calledUrls.some((url) => url.startsWith("https://172.31."))
         ).toBe(false);
     });
 });

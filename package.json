@@ -32,6 +32,7 @@
         "express": "^4.19.2",
         "extract-zip": "^2.0.1",
         "multer": "^2.0.2",
+        "selfsigned": "^1.10.14",
         "ws": "^8.17.0"
     },
     "type": "module",

@@ -8,23 +8,49 @@ const nickPath = path.join(
     ".grtr-nicknames.json"
 );
 
-export function registerNickname(nickname) {
+// ---------------------------------------------------------------------------
+// Internal helper — normalise old (string) and new ({ip,port}) storage formats
+// ---------------------------------------------------------------------------
+
+function parseEntry(val) {
+    if (!val) return null;
+    if (typeof val === "string") return { ip: val, port: 5050 };
+    return val;
+}
+
+// ---------------------------------------------------------------------------
+// Core CRUD
+// ---------------------------------------------------------------------------
+
+export function registerNickname(nickname, port = 5050) {
     const network = Object.values(os.networkInterfaces())
         .flat()
         .find((iface) => iface.family === "IPv4" && !iface.internal);
     const ip = network?.address;
     let nicks = {};
-    if (fs.existsSync(nickPath)) nicks = JSON.parse(fs.readFileSync(nickPath));
-    nicks[nickname] = ip;
+    if (fs.existsSync(nickPath))
+        nicks = JSON.parse(fs.readFileSync(nickPath, "utf-8"));
+    nicks[nickname] = { ip, port };
     fs.writeFileSync(nickPath, JSON.stringify(nicks, null, 2));
     console.log(`Registered nickname ${nickname} at ${ip}`);
 }
 
+// Returns just the IP string for backward compatibility
 export function getNicknameIP(nickname) {
-    if (!fs.existsSync(nickPath)) return null;
-    const nicks = JSON.parse(fs.readFileSync(nickPath));
-    return nicks[nickname] || null;
+    const entry = getNicknameEntry(nickname);
+    return entry?.ip ?? null;
 }
+
+// Returns { ip, port } — handles both storage formats
+export function getNicknameEntry(nickname) {
+    if (!fs.existsSync(nickPath)) return null;
+    const nicks = JSON.parse(fs.readFileSync(nickPath, "utf-8"));
+    return parseEntry(nicks[nickname]) ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// List / forget
+// ---------------------------------------------------------------------------
 
 export function listNicknames() {
     if (!fs.existsSync(nickPath)) {
@@ -38,10 +64,15 @@ export function listNicknames() {
         return;
     }
     const maxLen = Math.max(8, ...entries.map(([k]) => k.length)) + 2;
-    console.log(chalk.bold("NICKNAME".padEnd(maxLen) + "IP ADDRESS"));
-    console.log("─".repeat(maxLen + 18));
-    for (const [nick, ip] of entries) {
-        console.log(chalk.cyan(nick.padEnd(maxLen)) + chalk.white(ip ?? "unknown"));
+    console.log(chalk.bold("NICKNAME".padEnd(maxLen) + "IP ADDRESS       PORT"));
+    console.log("─".repeat(maxLen + 24));
+    for (const [nick, raw] of entries) {
+        const { ip, port } = parseEntry(raw);
+        console.log(
+            chalk.cyan(nick.padEnd(maxLen)) +
+                chalk.white((ip ?? "unknown").padEnd(17)) +
+                chalk.gray(String(port))
+        );
     }
 }
 

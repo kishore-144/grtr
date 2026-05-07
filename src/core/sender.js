@@ -1,13 +1,24 @@
 // network-transfer.js
 import fs from "fs";
 import path from "path";
+import https from "https";
 import { execFileSync } from "child_process";
 import axios from "axios";
 import FormData from "form-data";
 import chalk from "chalk";
-import { getNicknameIP } from "./nickname.js";
+import { WebSocket } from "ws";
+import { getNicknameEntry } from "./nickname.js";
+import { getToken, getMode, getConfig } from "./config.js";
 import archiver from "archiver";
 import os from "os";
+
+// ---------------------------------------------------------------------------
+// Module-level HTTPS agent
+// Self-signed certs are used; token provides authentication.
+// Created once to allow socket pool reuse across requests.
+// ---------------------------------------------------------------------------
+
+const httpsAgent = new https.Agent({ rejectUnauthorized: false });
 
 // ---------------------------------------------------------------------------
 // Private helpers
@@ -20,42 +31,31 @@ function formatBytes(bytes) {
     return `${(bytes / 1073741824).toFixed(2)} GB`;
 }
 
-// Sends a pre-flight request to check whether the receiver requires confirmation.
-// Returns:
-//   true  — receiver confirmed (confirm mode, user said yes)
-//   false — receiver declined (confirm mode, user said no / timed out)
-//   null  — receiver not in confirm mode (proceed without asking)
-async function sendPreflight(ip, filePath, fileSize) {
+// Sends a pre-flight to /request.
+// Returns: true (accepted), false (declined), null (404 = no confirm mode → proceed)
+async function sendPreflight(ip, port, filePath, fileSize, token) {
+    const headers = token ? { "x-grtr-token": token } : {};
     try {
         const res = await axios.post(
-            `http://${ip}:5050/request`,
+            `https://${ip}:${port}/request`,
             {
                 senderHostname: os.hostname(),
                 filename: path.basename(filePath),
                 size: fileSize,
             },
-            { timeout: 35000 } // 25 s prompt + ~10 s network buffer
+            { timeout: 35000, httpsAgent, headers }
         );
         return res.data?.accepted ?? null;
     } catch (err) {
         if (err.response?.status === 404) return null; // no confirm mode — proceed
-        throw err; // real network / server error — bubble up to sendFile
+        throw err;
     }
 }
 
 // ---------------------------------------------------------------------------
-// sendFile — send a file or folder to a device by nickname
-// opts.showProgress controls whether an inline progress bar is rendered.
-// Set to false when sending to multiple devices to avoid interleaved output.
+// sendFile
 // ---------------------------------------------------------------------------
 
-/**
- * Public: sendFile
- * - nickname: device nickname to resolve on the network
- * - targetPath: file or folder to send
- * - medium: "lan" | "wan" (optional, reserved for future WAN routing)
- * - opts.showProgress: display an inline progress bar (default true)
- */
 export async function sendFile(
     nickname,
     targetPath,
@@ -70,21 +70,51 @@ export async function sendFile(
         return;
     }
 
-    let ip = getNicknameIP(nickname);
+    const token = getToken();
+
+    // ── Resolve target IP + port ─────────────────────────────────────────────
+    let entry = getNicknameEntry(nickname);
+    let ip = entry?.ip ?? null;
+    let port = entry?.port ?? 5050;
 
     if (!ip) {
-        console.log(
-            chalk.cyan(`🔍 Searching for '${nickname}' on local network...`)
-        );
-        ip = await discoverDevice(nickname, medium);
+        console.log(chalk.cyan(`🔍 Searching for '${nickname}' on local network...`));
+        ip = await discoverDevice(nickname, token);
         if (!ip) {
             console.log(
                 chalk.redBright(`✖ Could not locate '${nickname}' on your network.`)
             );
             return;
         }
+        port = 5050; // discovery always scans the default port
     }
 
+    // ── WAN mode ─────────────────────────────────────────────────────────────
+    if (getMode() === "wan") {
+        const stat = fs.statSync(targetPath);
+        let fileToSend = targetPath;
+        if (stat.isDirectory()) {
+            const zipPath = `${targetPath}.zip`;
+            console.log(chalk.gray("📦 Compressing folder before transfer..."));
+            try {
+                await zipFolder(targetPath, zipPath);
+                fileToSend = zipPath;
+            } catch (err) {
+                console.log(chalk.redBright("✖ Compression failed: ") + chalk.gray(err.message));
+                return;
+            }
+        }
+        try {
+            await sendFileWAN(nickname, fileToSend, stat, { showProgress, token });
+        } finally {
+            if (stat.isDirectory() && fileToSend.endsWith(".zip")) {
+                try { fs.unlinkSync(fileToSend); } catch {}
+            }
+        }
+        return;
+    }
+
+    // ── LAN mode ─────────────────────────────────────────────────────────────
     const stat = fs.statSync(targetPath);
     let fileToSend = targetPath;
 
@@ -95,43 +125,30 @@ export async function sendFile(
             await zipFolder(targetPath, zipPath);
             fileToSend = zipPath;
         } catch (err) {
-            console.log(
-                chalk.redBright("✖ Compression failed: ") + chalk.gray(err.message)
-            );
+            console.log(chalk.redBright("✖ Compression failed: ") + chalk.gray(err.message));
             return;
         }
     }
 
     const fileSize = fs.statSync(fileToSend).size;
 
-    // Pre-flight — let the receiver confirm or decline (no-op when confirm mode is off)
+    // ── Pre-flight ────────────────────────────────────────────────────────────
     let preflightResult;
     try {
-        preflightResult = await sendPreflight(ip, fileToSend, fileSize);
+        preflightResult = await sendPreflight(ip, port, fileToSend, fileSize, token);
     } catch (err) {
-        console.log(
-            chalk.redBright("✖ Could not reach receiver: ") + chalk.gray(err.message)
-        );
-        if (stat.isDirectory()) {
-            try {
-                fs.unlinkSync(fileToSend);
-            } catch {}
-        }
+        console.log(chalk.redBright("✖ Could not reach receiver: ") + chalk.gray(err.message));
+        if (stat.isDirectory()) { try { fs.unlinkSync(fileToSend); } catch {} }
         return;
     }
 
     if (preflightResult === false) {
         console.log(chalk.yellow("⚠ Transfer declined by receiver."));
-        if (stat.isDirectory()) {
-            try {
-                fs.unlinkSync(fileToSend);
-            } catch {}
-        }
+        if (stat.isDirectory()) { try { fs.unlinkSync(fileToSend); } catch {} }
         return;
     }
 
-    // Build the multipart form — pass knownLength so getLengthSync() returns a
-    // precise total, which lets axios populate onUploadProgress.total.
+    // ── Build multipart form ──────────────────────────────────────────────────
     const form = new FormData();
     form.append("file", fs.createReadStream(fileToSend), { knownLength: fileSize });
 
@@ -146,17 +163,19 @@ export async function sendFile(
         ...form.getHeaders(),
         "x-grtr-is-folder": stat.isDirectory() ? "true" : "false",
         ...(contentLength !== undefined ? { "content-length": contentLength } : {}),
+        ...(token ? { "x-grtr-token": token } : {}),
     };
 
     console.log(
         chalk.yellow(
-            `📤 Transferring '${path.basename(fileToSend)}' to ${nickname} (${ip})...`
+            `📤 Transferring '${path.basename(fileToSend)}' to ${nickname} (${ip}:${port})...`
         )
     );
 
     try {
-        await axios.post(`http://${ip}:5050/upload`, form, {
+        await axios.post(`https://${ip}:${port}/upload`, form, {
             headers,
+            httpsAgent,
             maxBodyLength: Infinity,
             maxContentLength: Infinity,
             timeout: 1000000,
@@ -179,28 +198,93 @@ export async function sendFile(
         console.log(chalk.greenBright("✅ Transfer completed successfully!"));
     } catch (err) {
         if (showProgress) process.stdout.write("\n");
-        console.log(
-            chalk.redBright("✖ Transfer failed: ") + chalk.gray(err.message)
-        );
+        console.log(chalk.redBright("✖ Transfer failed: ") + chalk.gray(err.message));
     } finally {
-        // Clean up the temporary zip we created for a directory transfer
         if (stat.isDirectory() && fileToSend.endsWith(".zip")) {
-            try {
-                fs.unlinkSync(fileToSend);
-            } catch {}
+            try { fs.unlinkSync(fileToSend); } catch {}
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// sendToMany — send the same file/folder to multiple devices in parallel
+// sendFileWAN — stream a file to a remote device via the WSS relay
+// ---------------------------------------------------------------------------
+
+async function sendFileWAN(nickname, filePath, stat, { showProgress = true, token = null } = {}) {
+    const { api } = getConfig();
+    if (!api || api.includes("example.com")) {
+        console.log(chalk.redBright("✖ No relay URL configured. Run: grtr newapi <url>"));
+        return;
+    }
+    const relayUrl = api.replace(/^http(s?):\/\//, (_, s) => (s ? "wss://" : "ws://"));
+    const fileSize = fs.statSync(filePath).size;
+
+    return new Promise((resolve) => {
+        const ws = new WebSocket(relayUrl, { rejectUnauthorized: false });
+
+        ws.on("open", () => {
+            ws.send(
+                JSON.stringify({
+                    type: "send",
+                    target: nickname,
+                    filename: path.basename(filePath),
+                    size: fileSize,
+                    token,
+                    senderHostname: os.hostname(),
+                })
+            );
+        });
+
+        ws.on("message", async (data) => {
+            let msg;
+            try { msg = JSON.parse(data.toString()); } catch { return; }
+
+            if (msg.type === "go") {
+                // Stream file in 64 KB chunks; for await keeps backpressure simple
+                const stream = fs.createReadStream(filePath, {
+                    highWaterMark: 64 * 1024,
+                });
+                let sent = 0;
+                for await (const chunk of stream) {
+                    ws.send(chunk);
+                    sent += chunk.byteLength;
+                    if (showProgress) {
+                        const pct = Math.min(100, Math.round((sent / fileSize) * 100));
+                        const filled = Math.round(pct / 5);
+                        process.stdout.write(
+                            `\r  [${
+                                "█".repeat(filled) + "░".repeat(20 - filled)
+                            }] ${pct}%  (${formatBytes(sent)} / ${formatBytes(fileSize)})  `
+                        );
+                    }
+                }
+                if (showProgress) process.stdout.write("\n");
+            } else if (msg.type === "done") {
+                console.log(chalk.greenBright("✅ WAN transfer completed!"));
+                ws.close();
+                resolve();
+            } else if (msg.type === "error") {
+                console.log(chalk.redBright(`✖ WAN transfer failed: ${msg.message}`));
+                ws.close();
+                resolve();
+            }
+        });
+
+        ws.on("error", (err) => {
+            console.log(chalk.redBright("✖ WAN connection error: ") + chalk.gray(err.message));
+            resolve();
+        });
+
+        ws.on("close", () => resolve());
+    });
+}
+
+// ---------------------------------------------------------------------------
+// sendToMany — parallel multi-device send
 // ---------------------------------------------------------------------------
 
 export async function sendToMany(nicknames, targetPath, medium) {
-    console.log(
-        chalk.cyan(`📡 Sending to ${nicknames.length} device(s) in parallel...`)
-    );
-    // showProgress: false prevents interleaved \r progress lines across workers
+    console.log(chalk.cyan(`📡 Sending to ${nicknames.length} device(s) in parallel...`));
     const results = await Promise.allSettled(
         nicknames.map((nick) =>
             sendFile(nick, targetPath, medium, { showProgress: false })
@@ -217,7 +301,7 @@ export async function sendToMany(nicknames, targetPath, medium) {
 }
 
 // ---------------------------------------------------------------------------
-// sendClipboard — read the system clipboard and send its text to a nickname
+// sendClipboard — read system clipboard and send as .txt file
 // ---------------------------------------------------------------------------
 
 export async function sendClipboard(nickname) {
@@ -232,13 +316,10 @@ export async function sendClipboard(nickname) {
                 { encoding: "utf8" }
             );
         } else {
-            // Linux: try xclip (X11), fall back to xsel
             try {
-                text = execFileSync(
-                    "xclip",
-                    ["-selection", "clipboard", "-o"],
-                    { encoding: "utf8" }
-                );
+                text = execFileSync("xclip", ["-selection", "clipboard", "-o"], {
+                    encoding: "utf8",
+                });
             } catch {
                 text = execFileSync("xsel", ["--clipboard", "--output"], {
                     encoding: "utf8",
@@ -246,9 +327,7 @@ export async function sendClipboard(nickname) {
             }
         }
     } catch (err) {
-        console.log(
-            chalk.redBright("✖ Could not read clipboard: ") + chalk.gray(err.message)
-        );
+        console.log(chalk.redBright("✖ Could not read clipboard: ") + chalk.gray(err.message));
         console.log(
             chalk.gray(
                 "  On Linux, install xclip:  sudo apt install xclip\n" +
@@ -266,69 +345,50 @@ export async function sendClipboard(nickname) {
     const tmpFile = path.join(os.tmpdir(), `grtr-clip-${Date.now()}.txt`);
     fs.writeFileSync(tmpFile, text, "utf8");
     console.log(
-        chalk.gray(
-            `📋 Clipboard content (${formatBytes(Buffer.byteLength(text, "utf8"))}) saved to temp file.`
-        )
+        chalk.gray(`📋 Clipboard (${formatBytes(Buffer.byteLength(text, "utf8"))}) saved to temp file.`)
     );
 
     try {
         await sendFile(nickname, tmpFile);
     } finally {
-        try {
-            fs.unlinkSync(tmpFile);
-        } catch {}
+        try { fs.unlinkSync(tmpFile); } catch {}
     }
 }
 
 /* ---------------------------------------------------------------------------
-   discoverDevice
-   - Scans all physical IPv4 subnets concurrently with a controlled concurrency limit.
-   - Excludes common virtual adapters (Hyper-V, WSL, Docker, VMware, loopback).
-   - Short-circuits on first matching nickname.
+   discoverDevice — concurrent subnet scan with worker pool
    --------------------------------------------------------------------------- */
 
-export async function discoverDevice(nickname, medium) {
+export async function discoverDevice(nickname, token = null) {
     const interfaces = os.networkInterfaces();
 
     console.log(chalk.gray("🔧 Gathering network interfaces..."));
 
-    // Pattern to exclude known virtual/irrelevant adapters on Windows and other OSes
     const virtualPattern =
         /(vEthernet|virtual|hyper-v|wsl|docker|vmware|loopback|tunnel|isatap|pontoon)/i;
 
-    // Build candidate interface list
     let candidates = Object.entries(interfaces)
         .flatMap(([name, addrs]) =>
             (addrs || []).map((addr) => ({ name, addr }))
         )
         .filter(
             ({ name, addr }) =>
-                addr &&
-                addr.family === "IPv4" &&
-                !addr.internal &&
-                // if medium is "lan" prefer LAN-like names; otherwise accept wifi/wlan too.
-                !virtualPattern.test(name)
+                addr && addr.family === "IPv4" && !addr.internal && !virtualPattern.test(name)
         );
 
-    // If filtering removed everything (common on some setups), fall back to any non-internal IPv4
     if (candidates.length === 0) {
         candidates = Object.entries(interfaces)
             .flatMap(([name, addrs]) =>
                 (addrs || []).map((addr) => ({ name, addr }))
             )
-            .filter(
-                ({ addr }) => addr && addr.family === "IPv4" && !addr.internal
-            );
+            .filter(({ addr }) => addr && addr.family === "IPv4" && !addr.internal);
     }
 
-    // Extract unique subnets (first 3 octets). Example: 192.168.1
     const subnets = [
         ...new Set(
             candidates
                 .map((c) =>
-                    c.addr.address
-                        ? c.addr.address.split(".").slice(0, 3).join(".")
-                        : null
+                    c.addr.address ? c.addr.address.split(".").slice(0, 3).join(".") : null
                 )
                 .filter(Boolean)
         ),
@@ -341,46 +401,40 @@ export async function discoverDevice(nickname, medium) {
 
     console.log(chalk.cyan(`🔎 Will scan subnets: ${subnets.join(", ")}`));
 
-    // CONFIG: tune these values to balance speed vs resource usage
-    const CONCURRENCY = 120; // max simultaneous requests across all subnets
-    const TIMEOUT = 250; // ms per request
-    const PROGRESS_DOT_EVERY = 50; // print a dot every N checks
+    const CONCURRENCY = 120;
+    const TIMEOUT = 250;
+    const PROGRESS_DOT_EVERY = 50;
+    const scanHeaders = token ? { "x-grtr-token": token } : {};
 
-    // Build flattened queue of IPs to scan across all subnets
     const queue = [];
     for (const subnet of subnets) {
-        for (let i = 1; i <= 255; i++) {
-            queue.push(`${subnet}.${i}`);
-        }
+        for (let i = 1; i <= 255; i++) queue.push(`${subnet}.${i}`);
     }
 
     console.log(
-        chalk.gray(
-            `🔎 Scanning ${queue.length} addresses with concurrency ${CONCURRENCY}...`
-        )
+        chalk.gray(`🔎 Scanning ${queue.length} addresses with concurrency ${CONCURRENCY}...`)
     );
 
     let foundIP = null;
     let aborted = false;
     let progressCounter = 0;
 
-    // Helper to scan a single IP for /whoami
     const scanIp = async (ip) => {
         if (aborted) return null;
         try {
-            const resp = await axios.get(`http://${ip}:5050/whoami`, {
+            const resp = await axios.get(`https://${ip}:5050/whoami`, {
                 timeout: TIMEOUT,
+                httpsAgent,
+                headers: scanHeaders,
             });
-            if (resp && resp.data && resp.data.nickname === nickname) {
+            if (resp?.data?.nickname === nickname) {
                 foundIP = ip;
                 aborted = true;
-                console.log(
-                    chalk.greenBright(`\n✅ Device '${nickname}' found at ${ip}`)
-                );
+                console.log(chalk.greenBright(`\n✅ Device '${nickname}' found at ${ip}`));
                 return ip;
             }
         } catch {
-            // ignore timeouts/failures silently (they're expected)
+            // expected — most hosts won't respond
         } finally {
             progressCounter++;
             if (progressCounter % PROGRESS_DOT_EVERY === 0)
@@ -389,7 +443,6 @@ export async function discoverDevice(nickname, medium) {
         return null;
     };
 
-    // Worker pool — CONCURRENCY workers consuming the queue
     const workers = new Array(CONCURRENCY).fill(null).map(async () => {
         while (!aborted) {
             const ip = queue.shift();
@@ -398,14 +451,10 @@ export async function discoverDevice(nickname, medium) {
         }
     });
 
-    // Wait for the workers to finish (or abort early)
     await Promise.all(workers);
 
     if (!foundIP) {
-        console.log(
-            "\n" +
-                chalk.redBright(`✖ No response from devices on scanned subnets.`)
-        );
+        console.log("\n" + chalk.redBright("✖ No response from devices on scanned subnets."));
         return null;
     }
 
